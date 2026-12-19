@@ -21,6 +21,9 @@ defaults (Indonesia Tax Settings › Government tax defaults) and skip without.
         --module erpbio_indonesia_localization.tests.test_government_sale
 """
 
+import unittest
+from unittest.mock import patch
+
 import frappe
 from frappe.utils import flt
 
@@ -152,3 +155,57 @@ class TestGovernmentSale(_ExportCase):
 		bp.save(ignore_permissions=True)
 		si.cancel()
 		self.assertEqual(len(self._bps(si.name)), 1)
+
+
+def _row(account, charge_type="Actual", row_id=None, tax_amount=0):
+	return frappe._dict(account_head=account, charge_type=charge_type, row_id=row_id, tax_amount=tax_amount)
+
+
+class TestBaseFollowsTheDocument(unittest.TestCase):
+	"""A cost dragged above or below the PPN on the document decides the base,
+	whatever the template says. No database: the settings lookups are replaced."""
+
+	def _run(self, taxes, template_inside, base=None, repicked=False):
+		from erpbio_indonesia_localization.doc_events import sales_invoice as si
+
+		doc = frappe._dict(
+			company="C",
+			taxes=taxes,
+			eil_govt_charges=[frappe._dict(treatment=si.PPN_TREATMENT, base=base)],
+		)
+		with (
+			patch.object(si, "_output_vat_accounts", return_value={"PPN"}),
+			patch.object(si, "_template_inside_count", return_value=template_inside),
+		):
+			inside = si._document_inside_count(doc)
+			doc.taxes = [r for r in taxes if r.account_head != "PPN"]
+			si._keep_document_base(doc, inside, repicked)
+		return doc.eil_govt_charges[0].base
+
+	def test_a_cost_above_the_ppn_is_inside(self):
+		taxes = [_row("Freight"), _row("PPN", "On Previous Row Total", 1)]
+		self.assertEqual(self._run(taxes, 0), "Net Total + Charges")
+
+	def test_a_cost_below_the_ppn_is_outside(self):
+		taxes = [_row("PPN", "On Net Total"), _row("Freight")]
+		self.assertEqual(self._run(taxes, 1), "Net Total")
+
+	def test_same_as_the_template_stays_automatic(self):
+		taxes = [_row("PPN", "On Net Total"), _row("Freight")]
+		self.assertIsNone(self._run(taxes, 0))
+
+	def test_a_template_chosen_again_clears_the_earlier_base(self):
+		taxes = [_row("PPN", "On Net Total"), _row("Freight")]
+		self.assertEqual(self._run(taxes, 0, "Net Total + Charges", repicked=True), "Automatic")
+
+	def test_without_a_ppn_row_the_accountant_s_base_stays(self):
+		self.assertEqual(self._run([_row("Freight")], 0, "Net Total + Charges", repicked=True), "Net Total + Charges")
+
+	def test_the_advance_row_does_not_count_as_a_cost(self):
+		taxes = [_row("PPN", tax_amount=-5), _row("Freight"), _row("PPN", "On Previous Row Total", 2)]
+		self.assertEqual(self._run(taxes, 0), "Net Total + Charges")
+
+	def test_costs_on_both_sides_are_refused(self):
+		taxes = [_row("Freight"), _row("PPN", "On Previous Row Total", 1), _row("Handling")]
+		with self.assertRaises(frappe.ValidationError):
+			self._run(taxes, 0)

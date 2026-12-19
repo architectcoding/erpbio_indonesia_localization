@@ -57,11 +57,13 @@ def before_validate(doc, method=None):
 	if not doc.get("eil_is_pemungut"):
 		return
 	_refuse_inclusive_vat(doc)
+	inside = _document_inside_count(doc)  # read before the strip takes the PPN row away
 	_strip_output_vat(doc)
-	if _charges(doc):
-		return  # already populated (or deliberately emptied on an existing doc)
-	for row in govt_rows_for(doc.get("taxes_and_charges"), doc.company):
-		doc.append("eil_govt_charges", row)
+	repicked = bool(_charges(doc))
+	if not repicked:
+		for row in govt_rows_for(doc.get("taxes_and_charges"), doc.company):
+			doc.append("eil_govt_charges", row)
+	_keep_document_base(doc, inside, repicked)
 
 
 
@@ -154,6 +156,57 @@ def _output_vat_accounts(company):
 			pluck="name",
 		)
 	)
+
+
+def _document_inside_count(doc):
+	"""How many cost rows the DOCUMENT's own PPN row taxes, or None when it does
+	not say (no PPN row, no costs, or a PPN computed on something else).
+
+	Counted over the rows that outlive the strip, so it can be compared with
+	_template_inside_count() and used as a position afterwards."""
+	rows = doc.get("taxes") or []
+	accounts = _output_vat_accounts(doc.company)
+	vat = next((r for r in rows if r.account_head in accounts and not is_advance_vat_row(r, accounts)), None)
+	if not vat or all(r.account_head in accounts for r in rows):
+		return None
+	if vat.charge_type == "On Net Total":
+		return 0
+	if vat.charge_type != "On Previous Row Total":
+		return None
+	return len([r for i, r in enumerate(rows, start=1) if i <= cint(vat.row_id) and r.account_head not in accounts])
+
+
+def _keep_document_base(doc, inside, repicked=False):
+	"""Carry the document's own PPN base over to the government charge.
+
+	A cost can be dragged above or below the PPN on the document itself, so the
+	template no longer says what the PPN was charged on. The strip removes the
+	row that does say it; without this, freight moved above the PPN on the order
+	fell out of the PPN base and off the faktur.
+
+	When document and template agree the row is left to `Automatic`, except when
+	a PPN row was put back on an invoice that already had its charges: that is a
+	new choice, so a base kept from the earlier one is cleared."""
+	ppn = next((r for r in _charges(doc) if r.get("treatment") == PPN_TREATMENT), None)
+	if inside is None or not ppn:
+		return
+	accounts = _output_vat_accounts(doc.company)
+	if inside == _template_inside_count(doc, accounts):
+		if repicked:
+			ppn.base = "Automatic"
+		return
+	if inside == 0:
+		ppn.base = "Net Total"
+	elif inside == len(doc.get("taxes") or []):
+		ppn.base = "Net Total + Charges"
+	else:
+		frappe.throw(
+			frappe._(
+				"This customer pays the PPN itself (WAPU). Put all costs above the PPN, or all below it, "
+				"so the PPN is worked out on the right amount."
+			),
+			title=frappe._("Government buyer"),
+		)
 
 
 def _strip_output_vat(doc):
