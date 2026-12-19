@@ -14,7 +14,8 @@
   "column_break_print",
   "show_on_print",
   "clear_on_payment",
-  "description"
+  "description",
+  "charge_preset"
  ],
  "fields": [
   {
@@ -83,12 +84,21 @@
    "fieldname": "description",
    "fieldtype": "Data",
    "label": "Description"
+  },
+  {
+   "fieldname": "charge_preset",
+   "fieldtype": "Data",
+   "label": "Charge Preset",
+   "hidden": 1,
+   "read_only": 1,
+   "print_hide": 1,
+   "description": "The entry of erpbio_general's Taxes & Costs list this row came from."
   }
  ],
  "index_web_pages_for_search": 0,
  "istable": 1,
  "links": [],
- "modified": "2026-07-27 12:00:00.000000",
+ "modified": "2026-12-20 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "ERPbio Indonesia Localization",
  "name": "EIL Govt Tax Charge",

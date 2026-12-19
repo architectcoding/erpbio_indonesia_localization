@@ -51,6 +51,9 @@ doc_events = {
 		"on_submit": "erpbio_indonesia_localization.doc_events.payment_entry.on_submit",
 		"on_cancel": "erpbio_indonesia_localization.doc_events.payment_entry.on_cancel",
 	},
+	"Customer": {
+		"before_validate": "erpbio_indonesia_localization.doc_events.customer.before_validate",
+	},
 	"Sales Order": {
 		# Carry the government/pemungut fact from the customer onto the order, so
 		# the invoice inherits it without a sales user knowing about WAPU.

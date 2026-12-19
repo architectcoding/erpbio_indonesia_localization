@@ -849,6 +849,7 @@ def get_invoice_govt_charges(sales_invoice):
 				"show_on_print": cint(r.show_on_print),
 				"clear_on_payment": cint(r.clear_on_payment),
 				"description": r.description,
+				"charge_preset": r.get("charge_preset"),
 			}
 			for r in doc.get("eil_govt_charges") or []
 		],
@@ -921,6 +922,8 @@ def update_invoice_govt_charges(sales_invoice, charges):
 	# bendahara sale the customer record didn't know about; clearing them all
 	# turns the invoice back into an ordinary one.
 	was_pemungut = cint(doc.get("eil_is_pemungut"))
+	if doc.docstatus == 1:
+		_refuse_booked_ppn(doc, rows)
 	doc.eil_is_pemungut = 1 if rows else 0
 	from erpbio_indonesia_localization.doc_events.sales_invoice import (
 		apply_treatment_rules,
@@ -965,6 +968,7 @@ def update_invoice_govt_charges(sales_invoice, charges):
 				"amount": amount,
 				"show_on_print": cint(r.get("show_on_print")),
 				"description": r.get("description"),
+				"charge_preset": r.get("charge_preset"),
 			},
 		)
 		apply_treatment_rules(row)
@@ -978,6 +982,22 @@ def update_invoice_govt_charges(sales_invoice, charges):
 		_repost_reclassification(doc)
 
 	return get_invoice_govt_charges(sales_invoice)
+
+
+def _refuse_booked_ppn(doc, rows):
+	"""The invoice itself booked who pays the PPN, or that nobody here does. Changing it
+	afterwards left invoice, ledger and faktur saying three things. What the buyer withheld may
+	still be corrected: the bukti potong is often only known later."""
+	from erpbio_indonesia_localization.doc_events.sales_invoice import PPN_TREATMENT
+
+	def ppn(found):
+		return sorted(
+			(r.get("account") or "", flt(r.get("rate"), 4), r.get("base") or "Automatic")
+			for r in found if (r.get("treatment") or PPN_TREATMENT) == PPN_TREATMENT
+		)
+
+	if bool(rows) != bool(doc.get("eil_is_pemungut")) or ppn(rows) != ppn(doc.get("eil_govt_charges") or []):
+		frappe.throw(_("Locked because the invoice is booked. To change it, cancel and amend."))
 
 
 def _repost_reclassification(doc):
@@ -1208,6 +1228,7 @@ CUSTOMER_TAX_FIELDS = (
 	"eil_tax_email",
 	"eil_country_code",
 	"eil_is_pemungut",
+	"eil_ppn_collector",
 	"eil_tax_name",
 	"eil_tax_address",
 )
@@ -1278,6 +1299,8 @@ def _effective_pemungut(row, pemungut_groups):
 	"""(is_pemungut, source) — the flag on the customer wins, otherwise the
 	customer group decides. Surfaced separately because a customer treated as
 	government purely through its group looks unflagged, which reads as a bug."""
+	if row.get("eil_ppn_collector"):
+		return row["eil_ppn_collector"] != "We collect", "flag"
 	if row.get("eil_is_pemungut"):
 		return True, "flag"
 	if row.get("customer_group") and row["customer_group"] in pemungut_groups:
@@ -1376,6 +1399,9 @@ def get_customer_tax(name):
 		"tax_message": message,
 		"is_pemungut": is_pemungut,
 		"pemungut_source": source,
+		# "Who pays the PPN?": absent until migrate has added the question
+		"asks_who_pays": frappe.get_meta("Customer").has_field("eil_ppn_collector"),
+		"group_pays": row.get("customer_group") in groups,
 		# Exactly what CoretaxFakturExport._buyer_bits would put on the faktur —
 		# shown so the blank-means-derived fields aren't a mystery.
 		"faktur_preview": {

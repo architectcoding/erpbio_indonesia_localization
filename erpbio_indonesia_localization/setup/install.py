@@ -89,7 +89,16 @@ CUSTOM_FIELDS = {
 			"label": "Government (Pemungut / WAPU)",
 			"fieldtype": "Check",
 			"insert_after": "eil_country_code",
-			"description": "This buyer collects and deposits the PPN itself (bendahara/pemungut) and withholds PPh 22. Auto-set for the customer groups listed in Indonesia Tax Settings.",
+			"description": "Follows Who Pays The PPN. Ticked when the customer itself is set to a tax collector; a customer group listed in Indonesia Tax Settings is not shown here.",
+			"read_only": 1,
+		},
+		{
+			"fieldname": "eil_ppn_collector",
+			"label": "Who Pays The PPN",
+			"fieldtype": "Select",
+			"options": "\nWe collect\nGovernment treasurer\nOther collector",
+			"insert_after": "eil_country_code",
+			"description": "Blank = the same as the customer group. Government treasurer: faktur code 02. Other collector, such as a state company: 03.",
 		},
 	],
 	# The seller's registered identity, for matching an incoming faktur (Pajak
@@ -376,11 +385,32 @@ CUSTOM_FIELDS = {
 			"allow_on_submit": 1,
 		},
 		{
+			"fieldname": "eil_pemungut_set_by_hand",
+			"label": "Who Pays The PPN Was Set By Accounting",
+			"fieldtype": "Check",
+			"insert_after": "eil_is_pemungut",
+			"read_only": 1,
+			"hidden": 1,
+			"print_hide": 1,
+			"description": "Accounting decided for this document; the customer's setting no longer does. Same name on the order and the invoice, so the order's answer is carried over.",
+		},
+		{
+			# The PPN row the buyer pays, taken out of Taxes and Charges so it is not
+			# counted: with its place, so it can be shown there and put back there.
+			"fieldname": "eil_collected_rows",
+			"label": "PPN Row Paid By The Buyer",
+			"fieldtype": "Long Text",
+			"insert_after": "eil_pemungut_set_by_hand",
+			"read_only": 1,
+			"hidden": 1,
+			"print_hide": 1,
+		},
+		{
 			"fieldname": "eil_govt_charges",
 			"label": "Government Tax Charges",
 			"fieldtype": "Table",
 			"options": "EIL Govt Tax Charge",
-			"insert_after": "eil_is_pemungut",
+			"insert_after": "eil_collected_rows",
 			"depends_on": "eil_is_pemungut",
 			# The withheld PPh 22 is often only known exactly when the bukti potong
 			# arrives, which is after the invoice is submitted. Editing is therefore
@@ -429,6 +459,19 @@ CUSTOM_FIELDS = {
 			"fieldtype": "Check",
 			"insert_after": "taxes_and_charges",
 			"description": "The buyer deposits the PPN itself and withholds PPh 22. Defaults from the customer; the accountant applies the actual charges on the invoice.",
+			# an order posts no tax: accounting may change it until its first invoice
+			"allow_on_submit": 1,
+		},
+		{
+			"fieldname": "eil_pemungut_set_by_hand",
+			"label": "Who Pays The PPN Was Set By Accounting",
+			"fieldtype": "Check",
+			"insert_after": "eil_is_pemungut",
+			"read_only": 1,
+			"hidden": 1,
+			"print_hide": 1,
+			"allow_on_submit": 1,
+			"description": "Accounting decided for this document; the customer's setting no longer does. Same name on the order and the invoice, so the order's answer is carried over.",
 		},
 		# Same two fields as on the invoice, same fieldnames on purpose:
 		# get_mapped_doc copies by name, so an identity captured when the order

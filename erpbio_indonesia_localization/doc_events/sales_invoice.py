@@ -23,9 +23,14 @@
 # is the government's obligation, and it reaches the SPT through the PPN Keluaran
 # report (computed from DPP x tarif), not through the ledger.
 
+import json
+
 import frappe
 from frappe.utils import cint, flt
 
+from erpbio_indonesia_localization.doc_events.sales_order import BY_HAND, guard_switch
+
+COLLECTED = "eil_collected_rows"
 PPN_TREATMENT = "PPN Dipungut Pemungut"
 
 
@@ -52,16 +57,21 @@ def before_validate(doc, method=None):
 	if doc.get("is_return"):
 		return
 	_carry_replaced_faktur(doc)
+	guard_switch(doc)
 	_derive_pemungut(doc)
 	_default_pemungut_kode(doc)
 	if not doc.get("eil_is_pemungut"):
+		if not doc.is_new() and cint(frappe.db.get_value("Sales Invoice", doc.name, "eil_is_pemungut")):
+			restore_output_vat(doc)
+		if doc.get(COLLECTED):
+			doc.set(COLLECTED, None)
 		return
 	_refuse_inclusive_vat(doc)
 	inside = _document_inside_count(doc)  # read before the strip takes the PPN row away
-	_strip_output_vat(doc)
+	ppn = _strip_output_vat(doc)
 	repicked = bool(_charges(doc))
 	if not repicked:
-		for row in govt_rows_for(doc.get("taxes_and_charges"), doc.company):
+		for row in govt_rows_for(doc.get("taxes_and_charges"), doc.company, ppn):
 			doc.append("eil_govt_charges", row)
 	_keep_document_base(doc, inside, repicked)
 
@@ -96,14 +106,22 @@ def _refuse_inclusive_vat(doc):
 	)
 
 
-def govt_rows_for(taxes_and_charges, company):
-	"""The government charges to apply, in priority order.
+def govt_rows_for(taxes_and_charges, company, ppn=None):
+	"""The government charges to apply, in priority order. `ppn`: the document's own PPN row,
+	whose rate the government's PPN takes.
+
+	Another app may keep them (erpbio_general's Taxes & Costs list, by the `eil_govt_rows`
+	hook: fn(company, template, ppn) -> rows, or None when it has none for this company).
 
 	The selling template the sales team already picked owns them, so the PPN they
 	quoted and the PPN on the faktur are the same number by construction. An
 	invoice raised by hand has no template to inherit from, so it falls back to
 	the per-company defaults in Indonesia Tax Settings — that path is what lets an
 	accountant produce a WAPU invoice with no order behind it."""
+	for path in frappe.get_hooks("eil_govt_rows"):
+		rows = frappe.get_attr(path)(company, taxes_and_charges, ppn)
+		if rows is not None:
+			return rows
 	if taxes_and_charges:
 		rows = frappe.get_all(
 			"EIL Govt Tax Charge",
@@ -218,16 +236,18 @@ def _strip_output_vat(doc):
 	longer be balanced (the payment hook expects net + PPN, but the bendahara
 	only ever pays net). A sales rep picking their usual "PPN 11%" template on
 	the order is the normal way this arrives, so fix it here rather than asking
-	them to know. Anything that is not output VAT is left exactly as it was."""
+	them to know. Anything that is not output VAT is left exactly as it was.
+
+	Returns the PPN row it took, and keeps it on the document with its place."""
 	rows = doc.get("taxes") or []
-	if not rows:
-		return
 	accounts = _output_vat_accounts(doc.company)
-	if not accounts:
-		return
 	removed = [r for r in rows if r.account_head in accounts]
 	if not removed:
-		return
+		return None
+	ppn = next((r for r in removed if not is_advance_vat_row(r, accounts)), None)
+	if ppn and doc.meta.has_field(COLLECTED):
+		at = len([r for r in rows[: rows.index(ppn)] if r.account_head not in accounts])
+		doc.set(COLLECTED, json.dumps({"at": at, "row": {f: ppn.get(f) for f in _row_fields(ppn)}}))
 	kept = [r for r in rows if r.account_head not in accounts]
 	# "On Previous Row Total/Amount" names its base by ROW POSITION, so removing a
 	# row from the middle silently repoints every reference below it at the wrong
@@ -251,6 +271,8 @@ def _strip_output_vat(doc):
 				title=frappe._("Government buyer"),
 			)
 		row.row_id = target
+	if doc.flags.eil_rows_given:
+		return ppn  # the page keeps showing the row, as paid by the buyer
 	frappe.msgprint(
 		frappe._("Removed {0} from Taxes and Charges: this is a government (pemungut/WAPU) buyer, so the PPN is collected by the buyer and is shown under Government Tax instead.").format(
 			", ".join(sorted({r.account_head for r in removed}))
@@ -258,6 +280,83 @@ def _strip_output_vat(doc):
 		title=frappe._("Government buyer"),
 		indicator="orange",
 	)
+	return ppn
+
+
+ROW_FIELDS = ("charge_type", "account_head", "description", "rate", "cost_center", "custom_charge_preset")
+
+
+def _row_fields(row):
+	return [f for f in ROW_FIELDS if row.meta.has_field(f)]
+
+
+def collected_row(doc):
+	"""{"at": how many rows stand above it, "row": the PPN row} that the buyer pays, or None.
+	An invoice from before the row was kept: rebuilt from the charge and its base."""
+	try:
+		kept = json.loads(doc.get(COLLECTED) or "null")
+	except ValueError:
+		kept = None
+	ppn = next((r for r in _charges(doc) if r.get("treatment") == PPN_TREATMENT), None)
+	rows = doc.get("taxes") or []
+	if not kept:
+		accounts = _output_vat_accounts(doc.company)
+		like = next(iter(_template_vat_rows(doc, accounts)), None)
+		account = like.account_head if like else next(
+			(a for a in sorted(accounts) if frappe.get_cached_value("Account", a, "company") == doc.company), None
+		)
+		if not ppn or not account:
+			return None
+		base = ppn.get("base") or "Automatic"
+		inside = _template_inside_count(doc, accounts)
+		if base == "Net Total":
+			at = 0
+		elif base == "Net Total + Charges" or inside is None:
+			at = len(rows)
+		else:
+			at = min(inside, len(rows))
+		kept = {"at": at, "row": {
+			"charge_type": "On Previous Row Total" if at else "On Net Total",
+			"account_head": account,
+			"description": (like.description if like else None) or "PPN {0:g}%".format(flt(ppn.rate)),
+			"rate": flt(ppn.rate),
+		}}
+	elif ppn and flt(ppn.rate):
+		kept["row"]["rate"] = flt(ppn.rate)  # the charge is what is booked
+	kept["at"] = min(cint(kept.get("at")), len(rows))
+	return kept
+
+
+def _template_vat_rows(doc, accounts):
+	if not doc.get("taxes_and_charges") or not accounts:
+		return []
+	return frappe.get_all(
+		"Sales Taxes and Charges",
+		filters={
+			"parent": doc.taxes_and_charges, "parenttype": "Sales Taxes and Charges Template",
+			"account_head": ["in", list(accounts)],
+		},
+		fields=["account_head", "description", "rate"],
+		order_by="idx asc",
+	)
+
+
+def _put_back(doc, kept):
+	"""The PPN row in the place it was taken from, the rows below it renumbered."""
+	at = kept["at"]
+	rows = list(doc.get("taxes") or [])
+	for row in rows:
+		if cint(row.row_id) > at:
+			row.row_id = str(cint(row.row_id) + 1)
+	new = doc.append("taxes", kept["row"])
+	if new.charge_type == "On Previous Row Total" and at:
+		new.row_id = str(at)
+	else:
+		new.charge_type = "On Net Total"
+	doc.set("taxes", [*rows[:at], new, *rows[at:]])
+	for i, row in enumerate(doc.taxes, start=1):
+		row.idx = i
+	return [new.account_head]
 
 
 def restore_output_vat(doc):
@@ -271,12 +370,17 @@ def restore_output_vat(doc):
 
 	Only ever called on the deliberate WAPU-off transition, never from validate:
 	an ordinary invoice whose PPN row was removed on purpose must stay that way."""
-	if doc.docstatus != 0 or not doc.get("taxes_and_charges"):
+	accounts = _output_vat_accounts(doc.company)
+	present = {t.account_head for t in (doc.get("taxes") or [])}
+	if doc.docstatus != 0 or present & accounts or doc.flags.eil_rows_given:
+		return []
+	kept = collected_row(doc) if doc.get(COLLECTED) else None
+	if kept:
+		return _put_back(doc, kept)
+	if not doc.get("taxes_and_charges"):
 		return []
 	from erpnext.controllers.accounts_controller import get_taxes_and_charges
 
-	accounts = _output_vat_accounts(doc.company)
-	present = {t.account_head for t in (doc.get("taxes") or [])}
 	restored = []
 	for row in get_taxes_and_charges("Sales Taxes and Charges Template", doc.taxes_and_charges):
 		head = row.get("account_head")
@@ -439,11 +543,18 @@ def _derive_pemungut(doc):
 	but an accountant who deliberately UNticks WAPU must have that stick: the
 	stored field can't tell an unticked box from an untouched one, so re-deriving
 	on every save would flip it back on — and rebuild the charges with it."""
-	from erpbio_indonesia_localization.doc_events.sales_order import is_pemungut_customer
+	from erpbio_indonesia_localization.doc_events.sales_order import is_pemungut_customer, order_answer
 
 	if not doc.get("customer"):
 		return
 	if doc.is_new():
+		if cint(doc.get(BY_HAND)):
+			return
+		order = order_answer(doc)
+		if order:
+			doc.eil_is_pemungut = order[0]
+			doc.set(BY_HAND, order[1])
+			return
 		if not doc.get("eil_is_pemungut") and is_pemungut_customer(doc.customer):
 			doc.eil_is_pemungut = 1
 		return
@@ -452,6 +563,7 @@ def _derive_pemungut(doc):
 	if frappe.db.get_value("Sales Invoice", doc.name, "customer") == doc.customer:
 		return
 	doc.eil_is_pemungut = 1 if is_pemungut_customer(doc.customer) else 0
+	doc.set(BY_HAND, 0)
 
 
 def _carry_replaced_faktur(doc):
@@ -480,18 +592,17 @@ def _default_pemungut_kode(doc):
 	the flag is. Left blank it exported as the default 01, declaring the PPN the
 	bendahara deposits as PPN we collected (T-002). Only a blank is filled: a
 	code the accountant chose -- 03 for a BUMN -- stays. When the flag comes off
-	a stored invoice (its customer changed), the code the flag put there goes
-	with it."""
-	code = pemungut_transaction_code()
+	a stored invoice (accounting switched it off, or its customer changed), the
+	code goes with it; when it comes on, an ordinary code gives way."""
+	from erpbio_indonesia_localization.doc_events.sales_order import collector_code
+
+	was = None if doc.is_new() else cint(frappe.db.get_value("Sales Invoice", doc.name, "eil_is_pemungut"))
+	code = doc.get("eil_kode_transaksi")
+	collectors = {"02", "03", pemungut_transaction_code()}
 	if doc.get("eil_is_pemungut"):
-		if not doc.get("eil_kode_transaksi"):
-			doc.eil_kode_transaksi = code
-		return
-	if (
-		not doc.is_new()
-		and doc.get("eil_kode_transaksi") == code
-		and cint(frappe.db.get_value("Sales Invoice", doc.name, "eil_is_pemungut"))
-	):
+		if not code or (was == 0 and code not in collectors):
+			doc.eil_kode_transaksi = collector_code(doc.customer)
+	elif was and code in collectors:
 		doc.eil_kode_transaksi = None
 
 
@@ -508,7 +619,10 @@ def validate(doc, method=None):
 	for row in _charges(doc):
 		apply_treatment_rules(row)
 		if not flt(row.rate):
-			continue  # a hand-entered figure from the bukti potong — leave it alone
+			# a hand-entered figure from the bukti potong — leave it alone
+			if flt(row.amount) > _billed_base(doc):
+				frappe.throw(frappe._("{0} cannot be more than the invoice.").format(row.description or row.treatment))
+			continue
 		base = dpp_base_for(doc, row)
 		row.amount = flt(base * flt(row.rate) / 100.0, doc.precision("base_net_total"))
 		if not cint(row.clear_on_payment):
